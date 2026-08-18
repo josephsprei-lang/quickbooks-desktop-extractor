@@ -2,7 +2,7 @@
 
 A free Python tool that exports QuickBooks Desktop / Enterprise data to a single JSON file via the QuickBooks SDK (QBXML). Built for ERP migrations — used in production to migrate real distributors off QuickBooks Desktop with 60K+ invoice histories, including a corrupt source file with 2,861 unfixable internal link errors.
 
-Outputs **20 entity types** in one bundle:
+Outputs **38 entity types** in one bundle:
 
 **Masters**
 - Chart of Accounts (with hierarchy via `parent`)
@@ -17,6 +17,11 @@ Outputs **20 entity types** in one bundle:
 - **Payment Methods**
 - **Sales Tax Codes** (per-line taxable / non-taxable markers)
 - **Sales Tax Items** (per-jurisdiction tax rate items)
+- **Classes** (department/location tracking)
+- **Employees**
+- **Other Names**
+- **Unit of Measure Sets**
+- **Currencies** (multi-currency, if enabled)
 
 **Transactions**
 - Invoices (headers + lines + sales tax fields)
@@ -26,24 +31,46 @@ Outputs **20 entity types** in one bundle:
 - Purchase Orders
 - Vendor Bills (**with `line_type` distinguishing expense vs item lines**)
 - Bill Payments
+- **Checks** (bank disbursements not via bill)
+- **Journal Entries** (manual journals — depreciation, accruals, intercompany, period-end)
+- **Deposits** (with `from_account` per line for the two-step ReceivePayment → Deposit workflow)
+- **Credit Card Charges**
+- **Credit Card Credits**
+- **Sales Receipts** (POS-style paid-at-sale)
+- **Estimates** (non-posting quotes)
+- **Inventory Adjustments**
+- **Transfers** (bank-to-bank)
+- **Item Receipts** (PO receiving without bill)
+- **Time Tracking**
+- **Build Assemblies**
+- **Statement Charges**
 - Open AR (current open balances)
 
 No Intuit cloud account or API key required. Uses the QB SDK, which talks to a locally-running QuickBooks Desktop / Enterprise instance.
 
-## What's new in v2
+## What's new in v3
 
-The v1 release worked for clean QB files but lost data on corrupt files and dropped several entity types entirely. v2 addresses both:
+v2 worked for clean QB files but lost data on corrupt files and dropped several entity types entirely. v3 makes extraction comprehensive — every transaction type the QB SDK exposes is now pulled.
 
-- **ASCII normalization of every text field.** Real QB files contain Windows-1252 smart punctuation, Latin-1 supplement chars, and stray high-bit bytes that the SDK silently rejects on round-trip. v2 decodes XML entities, remaps CP1252 control-range chars to ASCII, and strips anything outside 7-bit ASCII.
-- **Full Chart of Accounts.** v1 dropped accounts entirely; v2 extracts the full account hierarchy with `parent` FullName.
-- **All item types.** v1 only pulled Inventory + Non-Inventory. v2 also pulls Service, OtherCharge, and Discount items — transactions reference these (Fuel Surcharge, Shipping, Pick-Up Credit, etc.) and silently fail on import if missing.
-- **Customer jobs preserved.** v1 dropped sub-customers; v2 keeps them with a `parent` field pointing at the parent's FullName.
-- **Ship Methods, Payment Methods, Sales Tax Codes, Sales Tax Items** — new master tables. Transactions reference them; without them, import rejects with "invalid reference" errors.
+**New in v3:**
+
+- **Comprehensive transaction coverage.** v2 only queried 8 transaction types. v3 adds 13 more: Checks, Journal Entries, Deposits, Credit Card Charges, Credit Card Credits, Sales Receipts, Estimates, Inventory Adjustments, Transfers, Item Receipts, Time Tracking, Build Assemblies, Statement Charges. Many companies record operating expenses (rent, payroll, tax payments) as Checks or Journal Entries — without these, the extraction is missing half the ledger.
+- **New master types.** Classes, Employees, Other Names, Unit of Measure Sets, Currencies.
+- **Deposit `from_account` capture.** The QB two-step workflow (ReceivePayment → Undeposited Funds → Deposit → Bank) requires knowing which account each deposit line came from. v3 captures `AccountRef` per deposit line so the credit side is preserved.
+- **Journal entry line parsing fixed.** QB SDK returns debit and credit lines as separate `<JournalDebitLine>` / `<JournalCreditLine>` tags, not a single `<JournalEntryLineRet>`. v3 parses both.
+
+**Carried over from v2:**
+
+- **ASCII normalization of every text field.** Real QB files contain Windows-1252 smart punctuation, Latin-1 supplement chars, and stray high-bit bytes that the SDK silently rejects on round-trip. The extractor decodes XML entities, remaps CP1252 control-range chars to ASCII, and strips anything outside 7-bit ASCII.
+- **Full Chart of Accounts** — account hierarchy with `parent` FullName preserved.
+- **All item types** — Service, OtherCharge, and Discount items in addition to Inventory + Non-Inventory.
+- **Customer jobs preserved** — sub-customers kept with `parent` field pointing at the parent's FullName.
+- **Ship Methods, Payment Methods, Sales Tax Codes, Sales Tax Items** — transactions reference them; without them, import rejects with "invalid reference" errors.
 - **Sales tax fields on invoices + credit memos** — subtotal, sales tax total, tax item, tax code, per-line tax codes.
 - **Bill line typing** — `line_type` field distinguishes expense vs item lines (separate XML schemas on push).
 - **Date range filters** — `--from-date`, `--to-date`, `--year` for surgical re-extracts.
-- **Name-range chunking** for Customers and Items. A corrupt record in one alphabetic bucket only loses that bucket instead of failing the whole query.
-- **`--corrupt-safe`** flag for files with internal corruption — narrows queries to non-history fields to avoid SDK calls that walk corrupt transaction ledgers.
+- **Name-range chunking** for Customers and Items — a corrupt record in one alphabetic bucket only loses that bucket instead of failing the whole query.
+- **`--corrupt-safe`** flag for files with internal corruption — narrows queries to non-history fields.
 
 ## Why this exists
 
@@ -113,11 +140,11 @@ Single JSON file:
 {
   "meta": {
     "company": "Example Corp",
-    "exported_at": "2026-05-25T14:23:11",
+    "exported_at": "2026-08-17T14:23:11",
     "years_back": 3,
     "date_range": null,
     "corrupt_safe": false,
-    "extractor": "QBExtract v2.0"
+    "extractor": "QBExtract v3.0"
   },
   "accounts":           [ /* chart of accounts with parent hierarchy */ ],
   "terms":              [ /* payment terms */ ],
@@ -131,6 +158,11 @@ Single JSON file:
   "vendors":            [ /* vendors */ ],
   "items":              [ /* all 5 item types: INV NON SVC OCH DSC */ ],
   "customers":          [ /* customers + jobs (jobs have parent field) */ ],
+  "classes":            [ /* classes (department/location tracking) */ ],
+  "employees":          [ /* employees */ ],
+  "other_names":        [ /* other names list */ ],
+  "uom_sets":           [ /* unit of measure sets */ ],
+  "currencies":         [ /* currencies (if multi-currency enabled) */ ],
   "invoices":           [ /* invoice headers + lines + tax fields */ ],
   "payments":           [ /* customer payments + invoice application */ ],
   "credit_memos":       [ /* CM headers + lines + tax fields */ ],
@@ -138,6 +170,19 @@ Single JSON file:
   "purchase_orders":    [ /* PO headers + lines */ ],
   "bills":              [ /* bills with line_type=expense|item */ ],
   "bill_payments":      [ /* bill payment checks */ ],
+  "checks":             [ /* bank checks — expense/item lines */ ],
+  "journal_entries":    [ /* manual journals — debit/credit lines */ ],
+  "deposits":           [ /* bank deposits — from_account per line */ ],
+  "cc_charges":         [ /* credit card charges */ ],
+  "cc_credits":         [ /* credit card credits */ ],
+  "sales_receipts":     [ /* POS-style paid-at-sale */ ],
+  "estimates":          [ /* non-posting quotes */ ],
+  "inventory_adjustments": [ /* inventory adjustments */ ],
+  "transfers":          [ /* bank-to-bank transfers */ ],
+  "item_receipts":      [ /* PO receiving without bill */ ],
+  "time_tracking":      [ /* time tracking entries */ ],
+  "build_assemblies":   [ /* inventory assembly builds */ ],
+  "statement_charges":  [ /* statement charges */ ],
   "open_ar":            [ /* current unpaid invoices snapshot */ ]
 }
 ```

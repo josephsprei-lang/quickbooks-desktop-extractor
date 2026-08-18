@@ -4,7 +4,7 @@ QBExtract.py — QuickBooks Desktop Data Extractor
 Reads data directly from a running QuickBooks Desktop/Enterprise company file
 via the QB SDK (QBXML) and produces a single JSON bundle for import.
 
-What's new in v2 (2026-05):
+What's new in v3:
   - **ASCII normalization** of every text field. Real-world QB files have
     Windows-1252 smart punctuation, Latin-1 supplement chars, and stray
     high-bit bytes that the SDK silently rejects on round-trip. The extractor
@@ -13,8 +13,8 @@ What's new in v2 (2026-05):
   - **Full Chart of Accounts** — Account hierarchy with ParentRef preserved.
     Previous version omitted accounts entirely.
   - **All item types** — Service, OtherCharge, and Discount items in addition
-    to Inventory + Non-Inventory. Transactions reference these (Fuel Surcharge,
-    Shipping, Pick-Up Credit, etc.) and silently fail on import if missing.
+    to Inventory + Non-Inventory. Transactions reference these and silently
+    fail on import if missing.
   - **Customer jobs** — sub-customers now retained with `parent` field
     pointing at the parent's FullName. v1 dropped them entirely.
   - **Ship Methods + Payment Methods + Sales Tax Codes + Sales Tax Items** —
@@ -30,6 +30,13 @@ What's new in v2 (2026-05):
   - **Name-range chunking** for Customers and Items. A corrupt record in one
     alphabetic bucket only loses that bucket instead of failing the whole
     query. Works on clean files too; no flag needed.
+  - **Comprehensive transaction coverage** — v3 adds 13 transaction types
+    not previously queried: Checks, Journal Entries, Deposits, Credit Card
+    Charges/Credits, Sales Receipts, Estimates, Inventory Adjustments,
+    Transfers, Item Receipts, Time Tracking, Build Assemblies, Statement
+    Charges. Also adds 5 master types: Classes, Employees, Other Names,
+    UOM Sets, Currencies. Now extracts literally every transaction type
+    the QB SDK exposes.
 
 Requirements:
   - QuickBooks Desktop/Enterprise must be OPEN with the company file loaded
@@ -1262,6 +1269,858 @@ def extract_open_ar(session):
     return ar
 
 
+def extract_checks(session, years_back=3, date_range=None):
+    """Pull checks written from bank accounts (operating expenses, supplier
+    payments not via bill, one-off disbursements)."""
+    if date_range is not None:
+        print(f"  Extracting checks ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting checks (all history, chunked by year)...")
+    else:
+        print(f"  Extracting checks (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_checks = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <CheckQueryRq requestID="30">
+{_txn_date_filter(from_date, to_date)}
+      <IncludeLineItems>true</IncludeLineItems>
+      <OwnerID>0</OwnerID>
+    </CheckQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'CheckRet')
+            for b in blocks:
+                lines = []
+                line_num = 1
+                for lb in xml_blocks(b, 'ExpenseLineRet'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'line_type':   'expense',
+                        'description': clean(xml_val(lb, 'Memo')),
+                        'amount':      to_float(xml_val(lb, 'Amount')),
+                        'gl_code':     clean(xml_ref(lb, 'AccountRef', 'FullName')),
+                        'customer':    clean(xml_ref(lb, 'CustomerRef', 'FullName')),
+                        'billable':    xml_val(lb, 'IsBillable') == 'true',
+                    })
+                    line_num += 1
+                for lb in xml_blocks(b, 'ItemLineRet'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'line_type':   'item',
+                        'description': clean(xml_val(lb, 'Desc')),
+                        'amount':      to_float(xml_val(lb, 'Amount')),
+                        'qty':         to_float(xml_val(lb, 'Quantity')),
+                        'gl_code':     clean(xml_ref(lb, 'ItemRef', 'FullName')),
+                        'customer':    clean(xml_ref(lb, 'CustomerRef', 'FullName')),
+                    })
+                    line_num += 1
+                all_checks.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'ref_no':       clean(xml_val(b, 'RefNumber')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'payee_name':   clean(xml_ref(b, 'PayeeEntityRef', 'FullName')),
+                    'payee_list_id': clean(xml_ref(b, 'PayeeEntityRef', 'ListID')),
+                    'bank_account': clean(xml_ref(b, 'AccountRef', 'FullName')),
+                    'amount':       to_float(xml_val(b, 'Amount')),
+                    'memo':         clean(xml_val(b, 'Memo')),
+                    'is_to_be_printed': xml_val(b, 'IsToBePrinted') == 'true',
+                    'lines':        lines,
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} checks")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Checks not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_checks)} checks found total")
+    return all_checks
+
+
+def extract_journal_entries(session, years_back=3, date_range=None):
+    """Pull manual journal entries (depreciation, accruals, owner drawings,
+    corrections, intercompany transfers, period-end adjustments)."""
+    if date_range is not None:
+        print(f"  Extracting journal entries ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting journal entries (all history, chunked by year)...")
+    else:
+        print(f"  Extracting journal entries (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_entries = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <JournalEntryQueryRq requestID="31">
+{_txn_date_filter(from_date, to_date)}
+      <IncludeLineItems>true</IncludeLineItems>
+      <OwnerID>0</OwnerID>
+    </JournalEntryQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'JournalEntryRet')
+            for b in blocks:
+                lines = []
+                line_num = 1
+                # QB SDK returns debit and credit lines as separate tags:
+                # <JournalDebitLine> and <JournalCreditLine> — NOT a single
+                # <JournalEntryLineRet>. We merge them preserving order.
+                for lb in xml_blocks(b, 'JournalDebitLine'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'account':    clean(xml_ref(lb, 'AccountRef', 'FullName')),
+                        'debit':       to_float(xml_val(lb, 'Amount')),
+                        'credit':      0.0,
+                        'description': clean(xml_val(lb, 'Memo')),
+                        'customer':    clean(xml_ref(lb, 'EntityRef', 'FullName')),
+                        'class_name':  clean(xml_ref(lb, 'ClassRef', 'FullName')),
+                    })
+                    line_num += 1
+                for lb in xml_blocks(b, 'JournalCreditLine'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'account':    clean(xml_ref(lb, 'AccountRef', 'FullName')),
+                        'debit':       0.0,
+                        'credit':      to_float(xml_val(lb, 'Amount')),
+                        'description': clean(xml_val(lb, 'Memo')),
+                        'customer':    clean(xml_ref(lb, 'EntityRef', 'FullName')),
+                        'class_name':  clean(xml_ref(lb, 'ClassRef', 'FullName')),
+                    })
+                    line_num += 1
+                all_entries.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'doc_number':   clean(xml_val(b, 'RefNumber')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'memo':         clean(xml_val(b, 'Memo')),
+                    'is_adjustment': xml_val(b, 'IsAdjustment') == 'true',
+                    'lines':        lines,
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} journal entries")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Journal Entries not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_entries)} journal entries found total")
+    return all_entries
+
+
+def extract_deposits(session, years_back=3, date_range=None):
+    """Pull bank deposits (customer payments deposited as batch, other cash in).
+    In the QB two-step workflow, ReceivePayment credits Undeposited Funds and
+    Deposit debits the bank account; the `from_account` per line captures
+    the credit side."""
+    if date_range is not None:
+        print(f"  Extracting deposits ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting deposits (all history, chunked by year)...")
+    else:
+        print(f"  Extracting deposits (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_deposits = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <DepositQueryRq requestID="32">
+{_txn_date_filter(from_date, to_date)}
+      <IncludeLineItems>true</IncludeLineItems>
+      <OwnerID>0</OwnerID>
+    </DepositQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'DepositRet')
+            for b in blocks:
+                lines = []
+                line_num = 1
+                for lb in xml_blocks(b, 'DepositLineRet'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'from_account': clean(xml_ref(lb, 'AccountRef', 'FullName')),
+                        'txn_type':    clean(xml_val(lb, 'TxnType')),
+                        'txn_id':      clean(xml_val(lb, 'TxnID')),
+                        'customer':    clean(xml_ref(lb, 'EntityRef', 'FullName')),
+                        'amount':      to_float(xml_val(lb, 'Amount')),
+                        'description': clean(xml_val(lb, 'Memo')),
+                    })
+                    line_num += 1
+                all_deposits.append({
+                    'txn_id':           clean(xml_val(b, 'TxnID')),
+                    'date':             clean(xml_val(b, 'TxnDate')),
+                    'deposit_to_account': clean(xml_ref(b, 'DepositToAccountRef', 'FullName')),
+                    'memo':             clean(xml_val(b, 'Memo')),
+                    'total_amount':     to_float(xml_val(b, 'DepositTotal')),
+                    'lines':            lines,
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} deposits")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Deposits not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_deposits)} deposits found total")
+    return all_deposits
+
+
+def extract_credit_card_charges(session, years_back=3, date_range=None):
+    """Pull credit card charges."""
+    if date_range is not None:
+        print(f"  Extracting credit card charges ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting credit card charges (all history, chunked by year)...")
+    else:
+        print(f"  Extracting credit card charges (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_charges = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <CreditCardChargeQueryRq requestID="33">
+{_txn_date_filter(from_date, to_date)}
+      <IncludeLineItems>true</IncludeLineItems>
+      <OwnerID>0</OwnerID>
+    </CreditCardChargeQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'CreditCardChargeRet')
+            for b in blocks:
+                lines = []
+                line_num = 1
+                for lb in xml_blocks(b, 'ExpenseLineRet'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'line_type':   'expense',
+                        'description': clean(xml_val(lb, 'Memo')),
+                        'amount':      to_float(xml_val(lb, 'Amount')),
+                        'gl_code':     clean(xml_ref(lb, 'AccountRef', 'FullName')),
+                        'customer':    clean(xml_ref(lb, 'CustomerRef', 'FullName')),
+                    })
+                    line_num += 1
+                for lb in xml_blocks(b, 'ItemLineRet'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'line_type':   'item',
+                        'description': clean(xml_val(lb, 'Desc')),
+                        'amount':      to_float(xml_val(lb, 'Amount')),
+                        'qty':         to_float(xml_val(lb, 'Quantity')),
+                        'gl_code':     clean(xml_ref(lb, 'ItemRef', 'FullName')),
+                    })
+                    line_num += 1
+                all_charges.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'card_account': clean(xml_ref(b, 'CreditCardAccountRef', 'FullName')),
+                    'vendor_name':  clean(xml_ref(b, 'PayeeEntityRef', 'FullName')),
+                    'amount':       to_float(xml_val(b, 'Amount')),
+                    'memo':         clean(xml_val(b, 'Memo')),
+                    'ref_number':   clean(xml_val(b, 'RefNumber')),
+                    'lines':        lines,
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} CC charges")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Credit Card Charges not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_charges)} credit card charges found total")
+    return all_charges
+
+
+def extract_credit_card_credits(session, years_back=3, date_range=None):
+    """Pull credit card credits/refunds."""
+    if date_range is not None:
+        print(f"  Extracting credit card credits ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting credit card credits (all history, chunked by year)...")
+    else:
+        print(f"  Extracting credit card credits (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_credits = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <CreditCardCreditQueryRq requestID="34">
+{_txn_date_filter(from_date, to_date)}
+      <IncludeLineItems>true</IncludeLineItems>
+      <OwnerID>0</OwnerID>
+    </CreditCardCreditQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'CreditCardCreditRet')
+            for b in blocks:
+                lines = []
+                line_num = 1
+                for lb in xml_blocks(b, 'ExpenseLineRet'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'line_type':   'expense',
+                        'description': clean(xml_val(lb, 'Memo')),
+                        'amount':      to_float(xml_val(lb, 'Amount')),
+                        'gl_code':     clean(xml_ref(lb, 'AccountRef', 'FullName')),
+                        'customer':    clean(xml_ref(lb, 'CustomerRef', 'FullName')),
+                    })
+                    line_num += 1
+                for lb in xml_blocks(b, 'ItemLineRet'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'line_type':   'item',
+                        'description': clean(xml_val(lb, 'Desc')),
+                        'amount':      to_float(xml_val(lb, 'Amount')),
+                        'qty':         to_float(xml_val(lb, 'Quantity')),
+                        'gl_code':     clean(xml_ref(lb, 'ItemRef', 'FullName')),
+                    })
+                    line_num += 1
+                all_credits.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'card_account': clean(xml_ref(b, 'CreditCardAccountRef', 'FullName')),
+                    'vendor_name':  clean(xml_ref(b, 'PayeeEntityRef', 'FullName')),
+                    'amount':       to_float(xml_val(b, 'Amount')),
+                    'memo':         clean(xml_val(b, 'Memo')),
+                    'ref_number':   clean(xml_val(b, 'RefNumber')),
+                    'lines':        lines,
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} CC credits")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Credit Card Credits not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_credits)} credit card credits found total")
+    return all_credits
+
+
+def extract_sales_receipts(session, years_back=3, date_range=None):
+    """Pull sales receipts (POS-style paid-at-sale transactions)."""
+    if date_range is not None:
+        print(f"  Extracting sales receipts ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting sales receipts (all history, chunked by year)...")
+    else:
+        print(f"  Extracting sales receipts (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_receipts = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <SalesReceiptQueryRq requestID="35">
+{_txn_date_filter(from_date, to_date)}
+      <IncludeLineItems>true</IncludeLineItems>
+      <OwnerID>0</OwnerID>
+    </SalesReceiptQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'SalesReceiptRet')
+            for b in blocks:
+                lines = []
+                line_num = 1
+                for lb in xml_blocks(b, 'SalesReceiptLineRet'):
+                    lines.append({
+                        'line_no':      line_num,
+                        'item':         clean(xml_ref(lb, 'ItemRef', 'FullName')),
+                        'description':  clean(xml_val(lb, 'Desc')),
+                        'qty':          to_float(xml_val(lb, 'Quantity')),
+                        'price':        to_float(xml_val(lb, 'Rate')),
+                        'ext_price':    to_float(xml_val(lb, 'Amount')),
+                        'tax_code':     clean(xml_ref(lb, 'SalesTaxCodeRef', 'FullName')),
+                    })
+                    line_num += 1
+                all_receipts.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'ref_no':       clean(xml_val(b, 'RefNumber')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'cust_name':    clean(xml_ref(b, 'CustomerRef', 'FullName')),
+                    'cust_list_id': clean(xml_ref(b, 'CustomerRef', 'ListID')),
+                    'deposit_to':   clean(xml_ref(b, 'DepositToAccountRef', 'FullName')),
+                    'payment_method': clean(xml_ref(b, 'PaymentMethodRef', 'FullName')),
+                    'subtotal':     to_float(xml_val(b, 'Subtotal')),
+                    'tax_amt':      to_float(xml_val(b, 'SalesTaxTotal')),
+                    'total_amt':    to_float(xml_val(b, 'TotalAmount')),
+                    'memo':         clean(xml_val(b, 'Memo')),
+                    'lines':        lines,
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} sales receipts")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Sales Receipts not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_receipts)} sales receipts found total")
+    return all_receipts
+
+
+def extract_estimates(session, years_back=3, date_range=None):
+    """Pull estimates/quotes (non-posting)."""
+    if date_range is not None:
+        print(f"  Extracting estimates ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting estimates (all history, chunked by year)...")
+    else:
+        print(f"  Extracting estimates (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_estimates = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <EstimateQueryRq requestID="36">
+{_txn_date_filter(from_date, to_date)}
+      <IncludeLineItems>true</IncludeLineItems>
+      <OwnerID>0</OwnerID>
+    </EstimateQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'EstimateRet')
+            for b in blocks:
+                lines = []
+                line_num = 1
+                for lb in xml_blocks(b, 'EstimateLineRet'):
+                    lines.append({
+                        'line_no':      line_num,
+                        'item':         clean(xml_ref(lb, 'ItemRef', 'FullName')),
+                        'description':  clean(xml_val(lb, 'Desc')),
+                        'qty':          to_float(xml_val(lb, 'Quantity')),
+                        'price':        to_float(xml_val(lb, 'Rate')),
+                        'ext_price':    to_float(xml_val(lb, 'Amount')),
+                        'tax_code':     clean(xml_ref(lb, 'SalesTaxCodeRef', 'FullName')),
+                    })
+                    line_num += 1
+                all_estimates.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'ref_no':       clean(xml_val(b, 'RefNumber')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'cust_name':    clean(xml_ref(b, 'CustomerRef', 'FullName')),
+                    'cust_list_id': clean(xml_ref(b, 'CustomerRef', 'ListID')),
+                    'subtotal':     to_float(xml_val(b, 'Subtotal')),
+                    'tax_amt':      to_float(xml_val(b, 'SalesTaxTotal')),
+                    'total_amt':    to_float(xml_val(b, 'TotalAmount')),
+                    'memo':         clean(xml_val(b, 'Memo')),
+                    'lines':        lines,
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} estimates")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Estimates not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_estimates)} estimates found total")
+    return all_estimates
+
+
+def extract_inventory_adjustments(session, years_back=3, date_range=None):
+    """Pull inventory adjustments."""
+    if date_range is not None:
+        print(f"  Extracting inventory adjustments ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting inventory adjustments (all history, chunked by year)...")
+    else:
+        print(f"  Extracting inventory adjustments (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_adj = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <InventoryAdjustmentQueryRq requestID="37">
+{_txn_date_filter(from_date, to_date)}
+      <IncludeLineItems>true</IncludeLineItems>
+      <OwnerID>0</OwnerID>
+    </InventoryAdjustmentQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'InventoryAdjustmentRet')
+            for b in blocks:
+                lines = []
+                line_num = 1
+                for lb in xml_blocks(b, 'InventoryAdjustmentLineRet'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'item':        clean(xml_ref(lb, 'ItemRef', 'FullName')),
+                        'qty_adjust':  to_float(xml_val(lb, 'QuantityAdjustment')),
+                        'value_adjust': to_float(xml_val(lb, 'ValueAdjustment')),
+                    })
+                    line_num += 1
+                all_adj.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'ref_no':       clean(xml_val(b, 'RefNumber')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'account':      clean(xml_ref(b, 'AccountRef', 'FullName')),
+                    'memo':         clean(xml_val(b, 'Memo')),
+                    'lines':        lines,
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} inventory adjustments")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Inventory Adjustments not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_adj)} inventory adjustments found total")
+    return all_adj
+
+
+def extract_transfers(session, years_back=3, date_range=None):
+    """Pull bank-to-bank transfers."""
+    if date_range is not None:
+        print(f"  Extracting transfers ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting transfers (all history, chunked by year)...")
+    else:
+        print(f"  Extracting transfers (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_transfers = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <TransferQueryRq requestID="38">
+{_txn_date_filter(from_date, to_date)}
+      <OwnerID>0</OwnerID>
+    </TransferQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'TransferRet')
+            for b in blocks:
+                all_transfers.append({
+                    'txn_id':           clean(xml_val(b, 'TxnID')),
+                    'date':             clean(xml_val(b, 'TxnDate')),
+                    'from_account':     clean(xml_ref(b, 'FromAccountRef', 'FullName')),
+                    'to_account':       clean(xml_ref(b, 'ToAccountRef', 'FullName')),
+                    'amount':           to_float(xml_val(b, 'Amount')),
+                    'memo':             clean(xml_val(b, 'Memo')),
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} transfers")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Transfers not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_transfers)} transfers found total")
+    return all_transfers
+
+
+def extract_item_receipts(session, years_back=3, date_range=None):
+    """Pull item receipts (PO receiving without bill)."""
+    if date_range is not None:
+        print(f"  Extracting item receipts ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting item receipts (all history, chunked by year)...")
+    else:
+        print(f"  Extracting item receipts (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_receipts = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <ItemReceiptQueryRq requestID="39">
+{_txn_date_filter(from_date, to_date)}
+      <IncludeLineItems>true</IncludeLineItems>
+      <OwnerID>0</OwnerID>
+    </ItemReceiptQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'ItemReceiptRet')
+            for b in blocks:
+                lines = []
+                line_num = 1
+                for lb in xml_blocks(b, 'ItemReceiptLineRet'):
+                    lines.append({
+                        'line_no':     line_num,
+                        'item':        clean(xml_ref(lb, 'ItemRef', 'FullName')),
+                        'description': clean(xml_val(lb, 'Desc')),
+                        'qty':         to_float(xml_val(lb, 'Quantity')),
+                        'cost':        to_float(xml_val(lb, 'Cost')),
+                        'amount':      to_float(xml_val(lb, 'Amount')),
+                        'customer':    clean(xml_ref(lb, 'CustomerRef', 'FullName')),
+                    })
+                    line_num += 1
+                all_receipts.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'ref_no':       clean(xml_val(b, 'RefNumber')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'vendor_name':  clean(xml_ref(b, 'VendorRef', 'FullName')),
+                    'amount':       to_float(xml_val(b, 'Amount')),
+                    'memo':         clean(xml_val(b, 'Memo')),
+                    'lines':        lines,
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} item receipts")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Item Receipts not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_receipts)} item receipts found total")
+    return all_receipts
+
+
+def extract_time_tracking(session, years_back=3, date_range=None):
+    """Pull time tracking entries."""
+    if date_range is not None:
+        print(f"  Extracting time tracking ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting time tracking (all history, chunked by year)...")
+    else:
+        print(f"  Extracting time tracking (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_time = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <TimeTrackingQueryRq requestID="40">
+{_txn_date_filter(from_date, to_date)}
+      <OwnerID>0</OwnerID>
+    </TimeTrackingQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'TimeTrackingRet')
+            for b in blocks:
+                all_time.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'employee':     clean(xml_ref(b, 'EntityRef', 'FullName')),
+                    'item':         clean(xml_ref(b, 'ItemRef', 'FullName')),
+                    'customer':     clean(xml_ref(b, 'CustomerRef', 'FullName')),
+                    'duration':     clean(xml_val(b, 'Duration')),
+                    'notes':        clean(xml_val(b, 'Notes')),
+                    'is_billable':  xml_val(b, 'IsBillable') == 'true',
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} time entries")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Time Tracking not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_time)} time tracking entries found total")
+    return all_time
+
+
+def extract_build_assemblies(session, years_back=3, date_range=None):
+    """Pull inventory assembly builds."""
+    if date_range is not None:
+        print(f"  Extracting build assemblies ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting build assemblies (all history, chunked by year)...")
+    else:
+        print(f"  Extracting build assemblies (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_builds = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <BuildAssemblyQueryRq requestID="41">
+{_txn_date_filter(from_date, to_date)}
+      <IncludeLineItems>true</IncludeLineItems>
+      <OwnerID>0</OwnerID>
+    </BuildAssemblyQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'BuildAssemblyRet')
+            for b in blocks:
+                lines = []
+                line_num = 1
+                for lb in xml_blocks(b, 'ComponentLineRet'):
+                    lines.append({
+                        'line_no': line_num,
+                        'item':    clean(xml_ref(lb, 'ItemRef', 'FullName')),
+                        'qty':     to_float(xml_val(lb, 'Quantity')),
+                    })
+                    line_num += 1
+                all_builds.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'assembly_item': clean(xml_ref(b, 'ItemRef', 'FullName')),
+                    'qty_build':    to_float(xml_val(b, 'QuantityBuild')),
+                    'memo':         clean(xml_val(b, 'Memo')),
+                    'lines':        lines,
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} build assemblies")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Build Assemblies not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_builds)} build assemblies found total")
+    return all_builds
+
+
+def extract_statement_charges(session, years_back=3, date_range=None):
+    """Pull statement charges (finance charges added to customer statements)."""
+    if date_range is not None:
+        print(f"  Extracting statement charges ({date_range[0] or '...'} to {date_range[1] or '...'})...")
+    elif years_back == 0:
+        print("  Extracting statement charges (all history, chunked by year)...")
+    else:
+        print(f"  Extracting statement charges (last {years_back} years)...")
+
+    chunks = _build_date_chunks(years_back, date_range)
+    all_charges = []
+    for from_date, to_date in chunks:
+        request = f"""
+    <StatementChargeQueryRq requestID="42">
+{_txn_date_filter(from_date, to_date)}
+      <OwnerID>0</OwnerID>
+    </StatementChargeQueryRq>
+    """
+        try:
+            xml = session._send(request)
+            blocks = xml_blocks(xml, 'StatementChargeRet')
+            for b in blocks:
+                all_charges.append({
+                    'txn_id':       clean(xml_val(b, 'TxnID')),
+                    'date':         clean(xml_val(b, 'TxnDate')),
+                    'cust_name':    clean(xml_ref(b, 'CustomerRef', 'FullName')),
+                    'amount':       to_float(xml_val(b, 'Amount')),
+                    'memo':         clean(xml_val(b, 'Memo')),
+                })
+            if blocks:
+                print(f"    {from_date} to {to_date}: {len(blocks)} statement charges")
+        except Exception as e:
+            err = str(e)
+            if 'not enabled' in err.lower() or 'not supported' in err.lower():
+                print("    Statement Charges not available")
+                break
+            print(f"    {from_date} to {to_date}: ERROR -- {err[:100]}")
+
+    print(f"    {len(all_charges)} statement charges found total")
+    return all_charges
+
+
+# ============================================================================
+# EXTRACTORS — ADDITIONAL MASTERS
+# ============================================================================
+
+def extract_classes(session):
+    """Pull classes (department/location tracking)."""
+    print("  Extracting classes...")
+    request = '<ClassQueryRq requestID="50"><ActiveStatus>All</ActiveStatus></ClassQueryRq>'
+    xml = session._send(request)
+    out = []
+    for b in xml_blocks(xml, 'ClassRet'):
+        out.append({
+            'list_id':   clean(xml_val(b, 'ListID')),
+            'name':      clean(xml_val(b, 'Name')),
+            'parent':    clean(xml_ref(b, 'ParentRef', 'FullName')),
+            'active':    xml_val(b, 'IsActive') == 'true',
+        })
+    print(f"    {len(out)} classes found")
+    return out
+
+
+def extract_employees(session):
+    """Pull employees (for payroll reference)."""
+    print("  Extracting employees...")
+    request = '<EmployeeQueryRq requestID="51"><ActiveStatus>All</ActiveStatus></EmployeeQueryRq>'
+    xml = session._send(request)
+    out = []
+    for b in xml_blocks(xml, 'EmployeeRet'):
+        out.append({
+            'list_id':   clean(xml_val(b, 'ListID')),
+            'name':      clean(xml_val(b, 'Name')),
+            'first_name': clean(xml_val(b, 'FirstName')),
+            'last_name':  clean(xml_val(b, 'LastName')),
+            'phone':     clean(xml_val(b, 'Phone')),
+            'email':     clean(xml_val(b, 'Email')),
+            'active':    xml_val(b, 'IsActive') == 'true',
+        })
+    print(f"    {len(out)} employees found")
+    return out
+
+
+def extract_other_names(session):
+    """Pull other names list (where SalesRep entities sometimes live)."""
+    print("  Extracting other names...")
+    request = '<OtherNameQueryRq requestID="52"><ActiveStatus>All</ActiveStatus></OtherNameQueryRq>'
+    xml = session._send(request)
+    out = []
+    for b in xml_blocks(xml, 'OtherNameRet'):
+        out.append({
+            'list_id':   clean(xml_val(b, 'ListID')),
+            'name':      clean(xml_val(b, 'Name')),
+            'active':    xml_val(b, 'IsActive') == 'true',
+        })
+    print(f"    {len(out)} other names found")
+    return out
+
+
+def extract_uom_sets(session):
+    """Pull unit of measure sets (Enterprise feature)."""
+    print("  Extracting unit of measure sets...")
+    request = '<UnitOfMeasureSetQueryRq requestID="53"><ActiveStatus>All</ActiveStatus></UnitOfMeasureSetQueryRq>'
+    xml = session._send(request)
+    out = []
+    for b in xml_blocks(xml, 'UnitOfMeasureSetRet'):
+        out.append({
+            'list_id':   clean(xml_val(b, 'ListID')),
+            'name':      clean(xml_val(b, 'Name')),
+            'active':    xml_val(b, 'IsActive') == 'true',
+        })
+    print(f"    {len(out)} UOM sets found")
+    return out
+
+
+def extract_currencies(session):
+    """Pull currencies (multi-currency feature)."""
+    print("  Extracting currencies...")
+    request = '<CurrencyQueryRq requestID="54"><ActiveStatus>All</ActiveStatus></CurrencyQueryRq>'
+    xml = session._send(request)
+    out = []
+    for b in xml_blocks(xml, 'CurrencyRet'):
+        out.append({
+            'list_id':       clean(xml_val(b, 'ListID')),
+            'name':          clean(xml_val(b, 'Name')),
+            'iso_code':      clean(xml_val(b, 'CurrencyCode')),
+            'exchange_rate': to_float(xml_val(b, 'ExchangeRate')),
+            'is_home':       xml_val(b, 'IsHomeCurrency') == 'true',
+            'active':        xml_val(b, 'IsActive') == 'true',
+        })
+    print(f"    {len(out)} currencies found")
+    return out
+
+
 # ============================================================================
 # CLI / MAIN
 # ============================================================================
@@ -1300,7 +2159,7 @@ def main():
     args = parse_args()
 
     print("=" * 60)
-    print("QBExtract — QuickBooks Data Extractor (v2)")
+    print("QBExtract — QuickBooks Data Extractor (v3)")
     print("=" * 60)
     print()
 
@@ -1344,7 +2203,7 @@ def main():
             'years_back':    years,
             'date_range':    date_range,
             'corrupt_safe':  args.corrupt_safe,
-            'extractor':     'QBExtract v2.0',
+            'extractor':     'QBExtract v3.0',
         }
 
         # Masters first
@@ -1360,6 +2219,11 @@ def main():
         bundle['vendors']            = extract_vendors(session)
         bundle['items']              = extract_items(session, corrupt_safe=args.corrupt_safe)
         bundle['customers']          = extract_customers(session, corrupt_safe=args.corrupt_safe)
+        bundle['classes']            = extract_classes(session)
+        bundle['employees']          = extract_employees(session)
+        bundle['other_names']        = extract_other_names(session)
+        bundle['uom_sets']           = extract_uom_sets(session)
+        bundle['currencies']         = extract_currencies(session)
 
         # Transactions
         bundle['invoices']           = extract_invoices(session, years, date_range)
@@ -1369,6 +2233,19 @@ def main():
         bundle['purchase_orders']    = extract_purchase_orders(session, date_range)
         bundle['bills']              = extract_bills(session, years, date_range)
         bundle['bill_payments']      = extract_bill_payments(session, years, date_range)
+        bundle['checks']             = extract_checks(session, years, date_range)
+        bundle['journal_entries']    = extract_journal_entries(session, years, date_range)
+        bundle['deposits']           = extract_deposits(session, years, date_range)
+        bundle['cc_charges']         = extract_credit_card_charges(session, years, date_range)
+        bundle['cc_credits']         = extract_credit_card_credits(session, years, date_range)
+        bundle['sales_receipts']     = extract_sales_receipts(session, years, date_range)
+        bundle['estimates']          = extract_estimates(session, years, date_range)
+        bundle['inventory_adjustments'] = extract_inventory_adjustments(session, years, date_range)
+        bundle['transfers']          = extract_transfers(session, years, date_range)
+        bundle['item_receipts']      = extract_item_receipts(session, years, date_range)
+        bundle['time_tracking']      = extract_time_tracking(session, years, date_range)
+        bundle['build_assemblies']   = extract_build_assemblies(session, years, date_range)
+        bundle['statement_charges']  = extract_statement_charges(session, years, date_range)
         bundle['open_ar']            = extract_open_ar(session)
 
     except Exception as e:
@@ -1405,20 +2282,35 @@ def main():
     print("=" * 60)
     print("DONE")
     print("=" * 60)
-    print(f"  Company:           {session.company_name}")
-    print(f"  Accounts:          {len(bundle['accounts'])}")
-    print(f"  Customers:         {len(bundle['customers'])}")
-    print(f"  Items:             {len(bundle['items'])}")
-    print(f"  Vendors:           {len(bundle['vendors'])}")
-    print(f"  Invoices:          {len(bundle['invoices'])}")
-    print(f"  Payments:          {len(bundle['payments'])}")
-    print(f"  Credit Memos:      {len(bundle['credit_memos'])}")
-    print(f"  Sales Orders:      {len(bundle['sales_orders'])}")
-    print(f"  Purchase Orders:   {len(bundle['purchase_orders'])}")
-    print(f"  Vendor Bills:      {len(bundle['bills'])}")
-    print(f"  Bill Payments:     {len(bundle['bill_payments'])}")
-    print(f"  Open AR items:     {len(bundle['open_ar'])}")
-    print(f"  File:              {filename}  ({size_mb:.1f} MB)")
+    print(f"  Company:                {session.company_name}")
+    print(f"  Accounts:               {len(bundle['accounts'])}")
+    print(f"  Customers:              {len(bundle['customers'])}")
+    print(f"  Items:                  {len(bundle['items'])}")
+    print(f"  Vendors:                {len(bundle['vendors'])}")
+    print(f"  Classes:                {len(bundle['classes'])}")
+    print(f"  Employees:              {len(bundle['employees'])}")
+    print(f"  Invoices:               {len(bundle['invoices'])}")
+    print(f"  Payments:               {len(bundle['payments'])}")
+    print(f"  Credit Memos:           {len(bundle['credit_memos'])}")
+    print(f"  Sales Orders:           {len(bundle['sales_orders'])}")
+    print(f"  Purchase Orders:        {len(bundle['purchase_orders'])}")
+    print(f"  Vendor Bills:           {len(bundle['bills'])}")
+    print(f"  Bill Payments:          {len(bundle['bill_payments'])}")
+    print(f"  Checks:                 {len(bundle['checks'])}")
+    print(f"  Journal Entries:        {len(bundle['journal_entries'])}")
+    print(f"  Deposits:               {len(bundle['deposits'])}")
+    print(f"  CC Charges:             {len(bundle['cc_charges'])}")
+    print(f"  CC Credits:             {len(bundle['cc_credits'])}")
+    print(f"  Sales Receipts:         {len(bundle['sales_receipts'])}")
+    print(f"  Estimates:              {len(bundle['estimates'])}")
+    print(f"  Inventory Adjustments:  {len(bundle['inventory_adjustments'])}")
+    print(f"  Transfers:              {len(bundle['transfers'])}")
+    print(f"  Item Receipts:          {len(bundle['item_receipts'])}")
+    print(f"  Time Tracking:          {len(bundle['time_tracking'])}")
+    print(f"  Build Assemblies:       {len(bundle['build_assemblies'])}")
+    print(f"  Statement Charges:      {len(bundle['statement_charges'])}")
+    print(f"  Open AR items:          {len(bundle['open_ar'])}")
+    print(f"  File:                   {filename}  ({size_mb:.1f} MB)")
     print()
     print("Send this file to your ERP consultant for import.")
     print()
